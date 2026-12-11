@@ -6,6 +6,7 @@ Uses projection for O(1) lookups, schedules retries with backoff, supports grace
 and dispatches to route-specific executors. Registers internal PayoutExecutor for route "payout".
 """
 import asyncio
+import logging
 from typing import Dict, Any, Optional
 from ..ledger import Ledger
 from .decision_engine import decide_next_action, short_history
@@ -13,9 +14,12 @@ from .execution_router import ExecutorBase, SimpleExecutor
 from .recovery_engine import handle_failure
 from ..projection import Projection
 import time
+from settlement.ledger import record_execution_receipt
 
 # Import local executor mapping
 from ..execution.payout_executor import PayoutExecutor
+
+logger = logging.getLogger(__name__)
 
 
 class WorkerManager:
@@ -74,68 +78,89 @@ class WorkerManager:
         while self._running:
             try:
                 item = await self.queue.get()
-                task_id = item["task_id"]
-                file_uri = item["file_uri"]
-                route = item["route"]
-                file_hash = item.get("file_hash", "")
+                try:
+                    task_id = item["task_id"]
+                    file_uri = item["file_uri"]
+                    route = item["route"]
+                    file_hash = item.get("file_hash", "")
+                    projection = self.projection.get(task_id) or {}
+                    events = [
+                        event for event in self.ledger.read_all_raw()
+                        if event.get("task_id") == task_id
+                    ]
+                    action = decide_next_action(projection, events).get("action")
 
-                # Use projection (O(1)) instead of replaying entire ledger
-                proj = self.projection.get(task_id)
-                events = [e for e in self.ledger.read_all_raw() if e.get("task_id") == task_id]
+                    if action in {"drop", "noop"}:
+                        continue
+                    if action != "execute":
+                        logger.warning("Ignoring unknown worker action %r for task %s", action, task_id)
+                        continue
 
-                # Pure decision
-                decision = decide_next_action(proj or {}, events)
-                action = decision.get("action")
-
-                if action == "drop" or action == "noop":
-                    # nothing to do
-                    self.queue.task_done()
-                    continue
-                if action == "execute":
                     try:
-                        # select executor by route
-                        exec_impl = self.executors.get(route, self.default_executor)
-                        await exec_impl.run(task_id, file_uri, route, self.ledger)
-                    except Exception as e:
-                        # append an execution failed event
-                        self.ledger.append({"event_type": "EXECUTION_FAILED", "task_id": task_id, "file_hash": file_hash, "file_uri": file_uri, "state": "FAILED", "timestamp": time.time(), "meta": {"error": str(e)}})
-                        proj = self.projection.get(task_id)
-                        last_event = self.ledger.last_event_for(task_id)
-                        last_event_dict = last_event.dict() if last_event is not None else {}
-                        # recovery_engine determines RETRY vs DLQ; pass schedule callback to schedule delayed enqueue
-                        handle_failure(proj or {}, last_event_dict, self.ledger, self._schedule_requeue_callback)
-                else:
-                    # unknown action, noop
-                    pass
-
-                self.queue.task_done()
+                        executor = self.executors.get(route, self.default_executor)
+                        result = await executor.run(task_id, file_uri, route, self.ledger)
+                        if route == "payout":
+                            receipt = result.get("receipt")
+                            if not isinstance(receipt, dict):
+                                raise ValueError("Payout executor returned no receipt")
+                            await asyncio.to_thread(
+                                record_execution_receipt,
+                                task_id,
+                                receipt,
+                            )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as error:
+                        failed = self.ledger.append({
+                            "event_type": "EXECUTION_FAILED",
+                            "task_id": task_id,
+                            "file_hash": file_hash,
+                            "file_uri": file_uri,
+                            "state": "FAILED",
+                            "timestamp": time.time(),
+                            "meta": {"error": str(error), "route": route},
+                        })
+                        handle_failure(
+                            projection,
+                            failed.dict(),
+                            self.ledger,
+                            self._schedule_requeue_callback,
+                        )
+                    else:
+                        self.ledger.append({
+                            "event_type": "RESULT",
+                            "task_id": task_id,
+                            "file_hash": file_hash,
+                            "file_uri": file_uri,
+                            "state": "SUCCEEDED",
+                            "timestamp": time.time(),
+                            "meta": result,
+                        })
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Worker failed while processing queue item")
+                finally:
+                    self.queue.task_done()
             except asyncio.CancelledError:
                 break
-            except Exception:
-                # swallow loop-level exceptions; ledger records failures
-                continue
 
     def _schedule_requeue_callback(self, task_id: str, file_uri: str, route: str, file_hash: str, delay: float = 0.0):
         """Recovery engine calls this to schedule a delayed requeue."""
         if self._shutdown:
             return
         if delay <= 0:
-            # immediate requeue
-            try:
-                self.enqueue(task_id, file_uri, route, file_hash)
-            except Exception:
-                pass
+            self.enqueue(task_id, file_uri, route, file_hash)
             return
         loop = asyncio.get_event_loop()
-        handle = loop.call_later(delay, lambda: self.enqueue(task_id, file_uri, route, file_hash))
+        handle = loop.call_later(
+            delay, lambda: self.enqueue(task_id, file_uri, route, file_hash)
+        )
         self._scheduled_handles.add(handle)
-        # remove handle on execution
+
         def _cleanup(h=handle):
-            try:
-                self._scheduled_handles.discard(h)
-            except Exception:
-                pass
-        # schedule a cleanup after delay + small margin
+            self._scheduled_handles.discard(h)
+
         loop.call_later(delay + 1.0, _cleanup)
 
     def enqueue(self, task_id: str, file_uri: str, route: str, file_hash: str):
